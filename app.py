@@ -150,5 +150,68 @@ restaurant_paragraph = restaurant_list[0]
 base_system_msg, base_user_prompt = restaurant_data_structure_prompt_generation(restaurant_paragraph=restaurant_paragraph)
 
 test_response = safe_llm_call(system_msg=base_system_msg, prompt_txt=base_user_prompt)
-print("\nTest response from LLM:\n")
-print(test_response)
+# print("\nTest response from LLM:\n")
+# print(test_response)
+
+### 3.1. Define the schema
+class Restaurant(BaseModel):
+    name: str
+    location: str
+    type: str
+    food_style: str
+    rating: Optional[float] = None
+    price_range: Optional[int] = None
+    signatures: List[str] = Field(default_factory=list)
+    vibe: Optional[str] = None
+    environment: str
+    shortcomings: List[str] = Field(default_factory=list)
+
+
+### 3.2. Use the validation method to validate the test_response from the unit test
+try:
+    restaurant_data = Restaurant.model_validate_json(test_response)
+    print(f"Success! Validated: {restaurant_data.name}")
+except ValidationError as e:
+    print(f"Validation failed: {e.json()}")
+    
+def JSON_auto_repair_prompts(candidate_json_output, error_message):
+    auto_repair_system_msg = """
+    You are an expert assistant for correcting JSON formatting errors.
+    Your task is to analyze the provided candidate JSON output and the associated error message, identify the formatting issues, and generate a corrected version of the JSON that adheres to proper syntax and structure.
+    """
+    auto_repair_prompt = f"""
+    Candidate JSON Output:
+    {candidate_json_output}
+
+    Error Message:
+    {error_message}
+    """
+    return auto_repair_system_msg, auto_repair_prompt
+
+structured_restaurant_lists = []
+for i, restaurant_paragraph in enumerate(restaurant_list):
+    ### 2.1: Produce your initial output
+    system_msg, user_prompt = restaurant_data_structure_prompt_generation(restaurant_paragraph=restaurant_paragraph)
+    initial_response = safe_llm_call(system_msg=system_msg, prompt_txt=user_prompt)
+
+    ### 2.2: Validation and Auto Correction loop on the output (Hint: while loop)
+    candidate_json_output = initial_response
+    while True:
+        try:
+            restaurant_data = Restaurant.model_validate_json(candidate_json_output)
+            structured_restaurant_lists.append(restaurant_data.model_dump())
+            break  # Exit the loop if validation is successful
+        except ValidationError as e:
+            error_message = e.json()
+            auto_repair_system_msg, auto_repair_prompt = JSON_auto_repair_prompts(candidate_json_output, error_message)
+            candidate_json_output = safe_llm_call(system_msg=auto_repair_system_msg, prompt_txt=auto_repair_prompt)
+
+    ### 2.3: Append your finalized response to the structured_restaurant_lists
+    structured_restaurant_lists.append(restaurant_data.model_dump())
+
+    # A manual progress bar
+    if (i+1)%20 == 0:
+        print(f'{i+1} out of {len(restaurant_list)} is done')
+
+# A final message to notify the completion
+print('ALL DONE!!')
