@@ -12,6 +12,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 import json
 
+import re
+
 # Load environment variables
 load_dotenv()
 
@@ -115,30 +117,42 @@ EXAMPLE_OUTPUT = """
         "zesty octopus ceviche"
     ],
     "vibe": "salt-air energy",
-    "environment": "a premier sun-drenched spot for open-air dining near the pier."
+    "environment": "a premier sun-drenched spot for open-air dining near the pier.",
     "shortcomings": []
     }}
 """
 
 ### Design your prompt here
 def restaurant_data_structure_prompt_generation(restaurant_paragraph):
-    base_system_msg = f"""
-    You are a helpful and precise assistant for extracting structured information about restaurants from unstructured text descriptions.
-    """
+    base_system_msg = (
+        "You are a helpful and precise assistant for extracting structured information "
+        "about restaurants from unstructured text descriptions."
+    )
     
     base_user_prompt = f"""
     Task:
-    Your task is to consistently transform any input restaurant description into a structured JSON format without any deviation.
+    Transform the restaurant description below into valid JSON only.
     
-    Constraints:
-    The JSON should strictly follow the schema defined below, ensuring that all fields are present and correctly formatted.
-    No ```json or code block formatting should be included in the output.
+    Rules:
+    - Return only valid JSON.
+    - Do not write Output:.
+    - Do not use markdown or code fences.
+    - Do not add explanations.
+    - Use exactly these fields:
+      name, location, type, food_style, rating, price_range, signatures, vibe, environment, shortcomings
+    - rating must be a number if present, otherwise null.
+    - price_range must be an integer equal to the number of dollar signs.
+    - signatures and shortcomings must be arrays of strings.
+    - If a field is missing, use null for scalar fields and [] for list fields.
 
     Restaurant description:
     {restaurant_paragraph}
 
     Example:
-    Input Restaurant Description: {EXAMPLE_RESTAURANT_PARAGRAPH}
+    
+    Input Restaurant Description:
+    {EXAMPLE_RESTAURANT_PARAGRAPH}
+    
     Output:
     {EXAMPLE_OUTPUT}
     
@@ -150,8 +164,9 @@ restaurant_paragraph = restaurant_list[0]
 base_system_msg, base_user_prompt = restaurant_data_structure_prompt_generation(restaurant_paragraph=restaurant_paragraph)
 
 test_response = safe_llm_call(system_msg=base_system_msg, prompt_txt=base_user_prompt)
-# print("\nTest response from LLM:\n")
-# print(test_response)
+
+print("\nTest response from LLM:\n")
+print(test_response)
 
 ### 3.1. Define the schema
 class Restaurant(BaseModel):
@@ -168,46 +183,78 @@ class Restaurant(BaseModel):
 
 
 ### 3.2. Use the validation method to validate the test_response from the unit test
+
+def extract_json(text):
+    """Extrai o primeiro bloco JSON válido de uma string."""
+    # Remove prefixos comuns
+    for prefix in ["Output:", "output:", "```json", "```"]:
+        if prefix in text:
+            text = text[text.index(prefix) + len(prefix):]
+    # Tenta encontrar o bloco JSON com chaves
+    match = re.search(r'\{.*\}', text, re.DOTALL)
+    if match:
+        return match.group(0).strip()
+    return text.strip()
+    
+cleaned_response = extract_json(test_response)
+
 try:
-    restaurant_data = Restaurant.model_validate_json(test_response)
-    print(f"Success! Validated: {restaurant_data.name}")
+    validated_restaurant = Restaurant.model_validate_json(cleaned_response)
+    print(f"Success! Validated: {validated_restaurant.name}")
 except ValidationError as e:
     print(f"Validation failed: {e.json()}")
     
-def JSON_auto_repair_prompts(candidate_json_output, error_message):
-    auto_repair_system_msg = """
-    You are an expert assistant for correcting JSON formatting errors.
-    Your task is to analyze the provided candidate JSON output and the associated error message, identify the formatting issues, and generate a corrected version of the JSON that adheres to proper syntax and structure.
-    """
+def json_auto_repair_prompts(candidate_json_output, error_message):
+    auto_repair_system_msg = (
+        "You are an expert assistant for correcting JSON formatting errors. "
+        "Return only valid JSON. Do not include Output:, markdown, code fences, "
+        "or any extra text before or after the JSON."
+    )
+    
     auto_repair_prompt = f"""
     Candidate JSON Output:
     {candidate_json_output}
 
     Error Message:
     {error_message}
+
+    Return only corrected valid JSON.
     """
+    
     return auto_repair_system_msg, auto_repair_prompt
 
 structured_restaurant_lists = []
+max_repair_attempts = 5
+
 for i, restaurant_paragraph in enumerate(restaurant_list):
     ### 2.1: Produce your initial output
     system_msg, user_prompt = restaurant_data_structure_prompt_generation(restaurant_paragraph=restaurant_paragraph)
     initial_response = safe_llm_call(system_msg=system_msg, prompt_txt=user_prompt)
+    if initial_response.strip() == "Failed after retries":
+        print(f"Skipped item {i+1} after repeated LLM failures")
+        continue
+
+    candidate_json_output = extract_json(initial_response)
 
     ### 2.2: Validation and Auto Correction loop on the output (Hint: while loop)
-    candidate_json_output = initial_response
-    while True:
+
+    for attempt in range(max_repair_attempts + 1):
         try:
-            restaurant_data = Restaurant.model_validate_json(candidate_json_output)
-            structured_restaurant_lists.append(restaurant_data.model_dump())
+            validated = Restaurant.model_validate_json(candidate_json_output)
+            structured_restaurant_lists.append(validated.model_dump())
             break  # Exit the loop if validation is successful
         except ValidationError as e:
+            if attempt == max_repair_attempts:
+                print(f"Skipped item {i+1} after repeated validation failures")
+                break
             error_message = e.json()
-            auto_repair_system_msg, auto_repair_prompt = JSON_auto_repair_prompts(candidate_json_output, error_message)
-            candidate_json_output = safe_llm_call(system_msg=auto_repair_system_msg, prompt_txt=auto_repair_prompt)
-
-    ### 2.3: Append your finalized response to the structured_restaurant_lists
-    structured_restaurant_lists.append(restaurant_data.model_dump())
+            auto_repair_system_msg, auto_repair_prompt = json_auto_repair_prompts(candidate_json_output, error_message)
+            candidate_json_output = extract_json(
+                safe_llm_call(system_msg=auto_repair_system_msg, prompt_txt=auto_repair_prompt)
+            )
+            if candidate_json_output.strip() == "Failed after retries":
+                print(f"Skipped item {i+1} after repeated LLM failures")
+                break
 
     # A manual progress bar
     if (i+1)%20 == 0:
@@ -215,3 +262,21 @@ for i, restaurant_paragraph in enumerate(restaurant_list):
 
 # A final message to notify the completion
 print('ALL DONE!!')
+
+### Print the 50th item in the structured_restaurant_lists
+print(structured_restaurant_lists[49])
+
+# Save your processed data to your folder by running the following code!
+structured_restaurant_lists_json = [
+    response for response in structured_restaurant_lists
+    if response.get("name") is not None and response.get("location") is not None
+]
+
+#For each item in the restaurant list, assign it with an itemId to be consistent with the one in the user review data:
+for i, response in enumerate(structured_restaurant_lists_json):
+    response["itemId"] = 1000001 + i
+    
+filename = "resources/structured_restaurant_data.json"
+
+with open(filename, "w", encoding="utf-8") as f:
+    json.dump(structured_restaurant_lists_json, f, indent=4, ensure_ascii=False)
